@@ -1,0 +1,36 @@
+# CI definition (not executed locally; included for the assessment's CI/CD requirement).
+name: ci
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: routesphere, POSTGRES_PASSWORD: routesphere, POSTGRES_DB: routesphere_test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm run build && npm test
+        working-directory: api
+      - run: npm audit --audit-level=high
+        working-directory: api
+  optimizer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt && python -m pytest -q && python benchmark.py
+        working-directory: optimizer
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm run lint && npm run typecheck && npm run build
+        working-directory: web

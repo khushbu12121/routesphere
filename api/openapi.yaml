@@ -1,0 +1,228 @@
+openapi: 3.0.3
+info:
+  title: RouteSphere API
+  version: 1.0.0
+  description: |
+    Fleet, shipment, dispatch & delivery tracking API. All endpoints except /auth/* require
+    `Authorization: Bearer <accessToken>`. Errors use `{ error: { code, message, details }, requestId }`.
+    Lists return `{ data, meta }`. Every response carries an `x-request-id` header.
+
+    **Shipment lifecycle:** created → assigned → picked_up → in_transit → out_for_delivery → delivered,
+    plus delayed, failed_delivery, cancelled. Invalid transitions return 409 INVALID_TRANSITION.
+servers:
+  - url: http://localhost:4006/api/v1
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: object, properties: { code: { type: string }, message: { type: string }, details: {} } }
+        requestId: { type: string }
+    Status:
+      type: string
+      enum: [created, assigned, picked_up, in_transit, out_for_delivery, delivered, delayed, failed_delivery, cancelled]
+    ShipmentCreate:
+      type: object
+      required: [originWarehouseId, destAddress, destLat, destLng, recipientName, weightKg, promisedBy]
+      properties:
+        customerId: { type: integer, description: Required for staff; ignored for customers (self) }
+        originWarehouseId: { type: integer }
+        destAddress: { type: string }
+        destLat: { type: number, minimum: -90, maximum: 90 }
+        destLng: { type: number, minimum: -180, maximum: 180 }
+        recipientName: { type: string }
+        recipientPhone: { type: string }
+        weightKg: { type: number, exclusiveMinimum: true, minimum: 0 }
+        priority: { type: string, enum: [standard, express, critical] }
+        windowStart: { type: string, format: date-time }
+        promisedBy: { type: string, format: date-time }
+    GpsEvent:
+      type: object
+      required: [eventId, shipmentId, lat, lng, recordedAt]
+      properties:
+        eventId: { type: string, description: Device-unique id. Re-sending the same id is idempotent. }
+        shipmentId: { type: integer }
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lng: { type: number, minimum: -180, maximum: 180 }
+        speedKmh: { type: number }
+        heading: { type: number }
+        recordedAt: { type: string, format: date-time, description: Device time. Used for ordering. }
+        source: { type: string, enum: [simulator, device, api] }
+  responses:
+    Unauthorized: { description: Missing/invalid token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: Role not permitted, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Validation: { description: Validation failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Conflict: { description: Invalid transition / capacity exceeded / concurrent modification, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+security: [{ bearer: [] }]
+tags:
+  - { name: Auth }
+  - { name: Shipments }
+  - { name: Dispatch }
+  - { name: Tracking }
+  - { name: Routes }
+  - { name: Fleet }
+  - { name: Analytics }
+  - { name: Notifications }
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Log in, returns access token (2h) + rotating refresh token (7d)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { email: { type: string }, password: { type: string } }, example: { email: dispatcher@routesphere.dev, password: Password123! } } } } }
+      responses: { '200': { description: Tokens and user }, '401': { $ref: '#/components/responses/Unauthorized' } }
+  /auth/refresh:
+    post: { tags: [Auth], security: [], summary: Rotate refresh token (old one is revoked), responses: { '200': { description: New token pair }, '401': { description: Invalid/revoked } } }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Revoke refresh token
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken:
+                  type: string
+      responses:
+        '200':
+          description: Refresh token revoked successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        example: true
+        '422':
+          $ref: '#/components/responses/Validation'
+  /auth/me:
+    get: { tags: [Auth], summary: Current user, responses: { '200': { description: User } } }
+
+  /shipments:
+    get:
+      tags: [Shipments]
+      summary: List shipments (scoped by role — drivers see assigned, customers see own)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/Status' } }
+        - { name: priority, in: query, schema: { type: string } }
+        - { name: warehouseId, in: query, schema: { type: integer } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: pageSize, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+      responses: { '200': { description: Paginated list } }
+    post:
+      tags: [Shipments]
+      summary: Create shipment (admin, dispatcher, customer). Creates pickup + delivery stops.
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ShipmentCreate' } } } }
+      responses: { '201': { description: Created }, '422': { $ref: '#/components/responses/Validation' } }
+  /shipments/{id}:
+    get:
+      tags: [Shipments]
+      summary: Shipment detail with stops, status timeline, proof, GPS history (not for customers) and allowed transitions
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: Detail }, '404': { description: Not found or not visible } }
+  /shipments/{id}/status:
+    patch:
+      tags: [Dispatch]
+      summary: Change status via the state machine (delivered requires /proof, assigned requires /assign)
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { status: { $ref: '#/components/schemas/Status' }, note: { type: string } } } } } }
+      responses: { '200': { description: Updated }, '409': { $ref: '#/components/responses/Conflict' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /shipments/{id}/assign:
+    post:
+      tags: [Dispatch]
+      summary: Assign/reassign driver + vehicle (transactional, row-locked, capacity-checked)
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { driverId: { type: integer }, vehicleId: { type: integer }, expectedVersion: { type: integer } } } } } }
+      responses: { '201': { description: Assignment }, '409': { $ref: '#/components/responses/Conflict' } }
+  /shipments/{id}/proof:
+    post:
+      tags: [Dispatch]
+      summary: Record proof of delivery and mark delivered
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody: { content: { application/json: { schema: { type: object, required: [recipientName], properties: { recipientName: { type: string }, notes: { type: string }, deliveredAt: { type: string, format: date-time }, imageData: { type: string, description: 'data:image/...;base64, (< ~1 MB)' } } } } } }
+      responses: { '201': { description: Proof }, '409': { $ref: '#/components/responses/Conflict' } }
+  /shipments/{id}/eta:
+    get: { tags: [Tracking], summary: Recompute ETA (Python service; falls back to local estimate), parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: ETA } } }
+  /shipments/{id}/events:
+    get: { tags: [Tracking], summary: GPS history (staff + assigned driver only), parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Events }, '403': { $ref: '#/components/responses/Forbidden' } } }
+  /shipments/{id}/label:
+    get: { tags: [Shipments], summary: Shipping label (MOCK label provider), parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Label data } } }
+
+  /tracking/events:
+    post:
+      tags: [Tracking]
+      summary: Ingest GPS events (single or { events:[...] } up to 200). Idempotent per eventId; out-of-order events stored but don't move latest position.
+      requestBody: { content: { application/json: { schema: { oneOf: [ { $ref: '#/components/schemas/GpsEvent' }, { type: object, properties: { events: { type: array, items: { $ref: '#/components/schemas/GpsEvent' } } } } ] } } } }
+      responses: { '202': { description: 'Per-event outcome: accepted | duplicate | out_of_order | anomaly' }, '422': { $ref: '#/components/responses/Validation' } }
+  /tracking/simulate:
+    post:
+      tags: [Tracking]
+      summary: SIMULATED GPS — advance a shipment N steps toward its destination (optionally inject duplicate + late events)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { shipmentId: { type: integer }, steps: { type: integer, default: 4 }, injectFaults: { type: boolean } } } } } }
+      responses: { '200': { description: Outcomes + new ETA } }
+  /tracking/live:
+    get: { tags: [Tracking], summary: Latest position of every active shipment, responses: { '200': { description: Positions } } }
+  /tracking/detect-delays:
+    post: { tags: [Dispatch], summary: Run delayed-shipment detection now (also runs every 60s), responses: { '200': { description: Delayed shipment ids } } }
+
+  /routes/optimize:
+    post:
+      tags: [Routes]
+      summary: Optimize the delivery sequence for a vehicle's active shipments (capacity + time windows)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { vehicleId: { type: integer } } } } } }
+      responses: { '201': { description: Route plan }, '503': { description: Route service unavailable } }
+  /routes:
+    get: { tags: [Routes], summary: Active route plans with ordered stops, parameters: [{ name: vehicleId, in: query, schema: { type: integer } }], responses: { '200': { description: Plans } } }
+
+  /fleet/vehicles:
+    get: { tags: [Fleet], summary: Vehicles with live load and next maintenance, responses: { '200': { description: Vehicles } } }
+    post: { tags: [Fleet], summary: Create vehicle (admin), responses: { '201': { description: Created } } }
+  /fleet/vehicles/{id}:
+    patch: { tags: [Fleet], summary: Change vehicle status, parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Updated } } }
+  /fleet/drivers:
+    get: { tags: [Fleet], summary: Drivers with availability and workload, responses: { '200': { description: Drivers } } }
+  /fleet/drivers/{id}:
+    patch: { tags: [Fleet], summary: Set driver availability, parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Updated } } }
+  /fleet/drivers/me/tasks:
+    get: { tags: [Fleet], summary: Driver task list in planned route order (driver role), responses: { '200': { description: Tasks } } }
+  /fleet/maintenance:
+    get: { tags: [Fleet], summary: Maintenance records, responses: { '200': { description: Records } } }
+    post: { tags: [Fleet], summary: Schedule maintenance, responses: { '201': { description: Created } } }
+  /fleet/maintenance/{id}:
+    patch: { tags: [Fleet], summary: 'Advance maintenance: scheduled → in_progress → completed', parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Updated } } }
+
+  /analytics/dashboard:
+    get: { tags: [Analytics], summary: Dispatcher dashboard KPIs, activity, alerts, warehouse queue, responses: { '200': { description: Dashboard } } }
+  /analytics/performance:
+    get: { tags: [Analytics], summary: On-time rate, utilization, driver performance, delays, responses: { '200': { description: Performance } } }
+  /analytics/fleet-report:
+    get: { tags: [Analytics], summary: 24h movement per vehicle trip computed by the Python service, responses: { '200': { description: Report } } }
+
+  /notifications:
+    get: { tags: [Notifications], summary: My notifications (+ ops broadcasts for staff), responses: { '200': { description: List with unread count } } }
+  /notifications/read-all:
+    post: { tags: [Notifications], summary: Mark all read, responses: { '200': { description: OK } } }
+  /notifications/{id}/read:
+    post: { tags: [Notifications], summary: Mark one read, parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: OK } } }
+  /notifications/{id}/retry:
+    post: { tags: [Notifications], summary: Retry a failed external delivery (MOCK provider), parameters: [{ name: id, in: path, required: true, schema: { type: integer } }], responses: { '200': { description: Result } } }
+
+  /meta/warehouses:
+    get: { tags: [Shipments], summary: Warehouses, responses: { '200': { description: List } } }
+  /meta/geocode:
+    get: { tags: [Shipments], summary: MOCK geocoder over a Delhi-NCR gazetteer, parameters: [{ name: q, in: query, schema: { type: string } }], responses: { '200': { description: Matches } } }
+  /meta/customers:
+    get: { tags: [Shipments], summary: Customer accounts (ops), responses: { '200': { description: List } } }
+  /meta/activity:
+    get: { tags: [Analytics], summary: Audit/activity log (ops), responses: { '200': { description: Entries } } }

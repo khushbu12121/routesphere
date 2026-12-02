@@ -1,0 +1,14 @@
+{
+  "name": "routesphere",
+  "private": true,
+  "description": "RouteSphere — fleet, shipment, dispatch & delivery tracking platform",
+  "scripts": {
+    "install:all": "npm --prefix api install && npm --prefix web install && pip install -r optimizer/requirements.txt",
+    "db:reset": "npm --prefix api run db:reset",
+    "dev:api": "npm --prefix api run dev",
+    "dev:web": "npm --prefix web run dev",
+    "dev:optimizer": "cd optimizer && python3 -m uvicorn app.main:app --reload --port 8000",
+    "test": "npm --prefix api test && cd optimizer && python3 -m pytest -q",
+    "lint": "npm --prefix web run lint && npm --prefix api run build && npm --prefix web run typecheck"
+  }
+}

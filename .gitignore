@@ -1,0 +1,14 @@
+node_modules/
+.next/
+.env
+.env.local
+__pycache__/
+.pytest_cache/
+*.tsbuildinfo
+
+# Environment files and secrets
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
